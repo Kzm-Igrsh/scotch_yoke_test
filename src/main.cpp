@@ -8,6 +8,9 @@
 //                  "p HI LO" duty HI for the first half turn and LO for the second, "p" off
 //                  "c" record a timestamp at every encoder edge, "d" dump the record as CSV
 //                  "b 1" brake during PWM off-time, "b 0" coast (default)
+//                  "a DEG" start the HI half turn DEG degrees after angle 0 (0 = default)
+//                  "v HZ" scale the profile duties each turn to hold HZ, "v" off
+//                  "h" (stopped only) turn slowly to the next whole turn (angle 0) and brake there
 
 namespace {
 constexpr uint8_t kMotorForwardPin = 2;  // Grove yellow: MF
@@ -40,8 +43,9 @@ constexpr uint32_t kHoldMs = 800;
 // Counts per output-shaft revolution (x4 quadrature). 0 = unknown, show counts/s only.
 // Measured 2026-10-15: 10 crank turns by hand = 2713 counts.
 constexpr int32_t kEncoderCountsPerRev = 271;
-// Second run gave 2710; the profile uses the mean so the half-turn boundary drifts less.
-constexpr float kEncoderCountsPerRevExact = 271.15F;
+// 2026-12-17: driven ~310 turns at 10 Hz and homed; the pin landed half a turn off what 271.15
+// predicted, which gives 270.92. The hand-turned value drifted ~0.3 deg per turn under the motor.
+constexpr float kEncoderCountsPerRevExact = 270.92F;
 
 // One entry per encoder edge. 12000 edges = about 2.2 s at full speed, 8 s at 5 Hz.
 constexpr size_t kCaptureCapacity = 12000;
@@ -78,9 +82,61 @@ uint32_t g_lastDisplayAtMs = 0;
 // barely slows the crank. Brake PWM (off-time = both HIGH) shorts the motor instead.
 bool g_brakePwm = false;
 
+// Homing: turn forward to the next count that is a whole number of turns, so the pin comes back to
+// the angle-0 position after every run. If it lands visibly off, the counts-per-turn value is off.
+constexpr uint8_t kHomeFarDuty = 130;
+constexpr uint8_t kHomeNearDuty = 85;
+constexpr int32_t kHomeNearCounts = 60;
+constexpr float kHomeMinLeadTurns = 0.3F;  // closer than this, go one more turn so the start is gentle
+constexpr uint32_t kHomeStuckMs = 200;
+constexpr uint8_t kHomeStuckStep = 20;
+constexpr uint32_t kHomeBrakeMs = 300;
+constexpr uint32_t kHomeTimeoutMs = 4000;
+// Brake this many counts before the target. Learned from each homing's overshoot, because the
+// coasting distance depends on load and speed and is hard to predict.
+float g_homeLeadCounts = 60.0F;
+bool g_homing = false;
+int32_t g_homeTarget = 0;
+uint8_t g_homeExtraDuty = 0;
+int32_t g_homeLastCount = 0;
+uint32_t g_homeLastMoveMs = 0;
+uint32_t g_homeStartMs = 0;
+
 bool g_profileEnabled = false;
 uint8_t g_profileHighDuty = 0;
 uint8_t g_profileLowDuty = 0;
+// Where the HI half turn starts, in turns. 0 puts the top speed at the stroke end
+// (asymmetric acceleration); 0.25 puts it mid-stroke (asymmetric velocity).
+float g_profilePhaseTurns = 0.0F;
+
+// Speed control: both profile duties are multiplied by g_dutyScale, which is corrected once per
+// turn so the crank averages g_targetHz. Keeping the HI:LO ratio keeps the waveform shape, and
+// A and B (HI/LO swapped) end up at the same frequency, so their sound cannot tell them apart.
+// Starting HI duty = kFeedforwardOffset + kFeedforwardDutyPerHz * target. Fitted to the duties the
+// controller settled at with 20 g on a flat bench (5 Hz: 125, 7.5 Hz: 169, 10 Hz: 218).
+constexpr float kFeedforwardDutyPerHz = 20.0F;
+constexpr float kFeedforwardOffset = 25.0F;
+constexpr float kSpeedGainDutyPerHz = 10.0F;    // HI duty change per turn per Hz of error
+// The kick spins the crank far above the target for a moment; correcting on that would drive the
+// duty to the floor and stall the yoke. Wait a few turns, cap each correction, and keep a floor.
+constexpr int32_t kSpeedSettleTurns = 3;
+constexpr float kSpeedMaxErrorHz = 2.0F;
+constexpr float kSpeedMinMaxDuty = 60.0F;  // the larger profile duty never goes below this
+// The per-turn correction never fires if the crank stops inside the LO half (it did with the shaft
+// vertical, where the weight loads the rail sideways). Re-kick and raise the duty when it stops.
+constexpr uint32_t kStuckRekickMs = 150;
+constexpr float kStuckDutyStep = 20.0F;
+bool g_speedControl = false;
+float g_targetHz = 0.0F;
+float g_dutyScale = 1.0F;
+bool g_dutySaturated = false;
+bool g_revTrackingValid = false;
+int32_t g_lastRevIndex = 0;
+int32_t g_revsSinceStart = 0;
+int32_t g_profileLastCount = 0;
+uint32_t g_profileLastMoveMs = 0;
+uint32_t g_lastRevUs = 0;
+float g_lastRevHz = 0.0F;
 
 struct EdgeSample {
   uint32_t tUs;
@@ -190,20 +246,153 @@ void updateRamp(uint32_t nowMs) {
 
 int32_t encoderCountSnapshot();
 
+uint8_t profileMaxDuty() {
+  return max(g_profileHighDuty, g_profileLowDuty);
+}
+
+uint8_t scaledDuty(uint8_t duty) {
+  if (!g_speedControl) {
+    return duty;
+  }
+  return static_cast<uint8_t>(constrain(lroundf(duty * g_dutyScale), 0L, 255L));
+}
+
+void resetSpeedControl() {
+  const uint8_t maxDuty = profileMaxDuty();
+  g_dutyScale = maxDuty > 0
+                    ? min(kFeedforwardOffset + kFeedforwardDutyPerHz * g_targetHz, 255.0F) / maxDuty
+                    : 1.0F;
+  g_dutySaturated = false;
+}
+
+// Measure the frequency over each full turn and nudge the duty scale toward the target.
+void updateSpeedControl(int32_t count) {
+  const int32_t revIndex = static_cast<int32_t>(floorf(count / kEncoderCountsPerRevExact));
+  const uint32_t nowUs = micros();
+  if (!g_revTrackingValid) {
+    g_revTrackingValid = true;
+    g_lastRevIndex = revIndex;
+    g_lastRevUs = nowUs;
+    g_revsSinceStart = 0;
+    return;
+  }
+  if (revIndex == g_lastRevIndex) {
+    return;
+  }
+  const uint32_t elapsedUs = nowUs - g_lastRevUs;
+  g_lastRevHz = elapsedUs > 0 ? abs(revIndex - g_lastRevIndex) * 1e6F / elapsedUs : 0.0F;
+  g_lastRevIndex = revIndex;
+  g_lastRevUs = nowUs;
+  ++g_revsSinceStart;
+
+  const uint8_t maxDuty = profileMaxDuty();
+  if (!g_speedControl || maxDuty == 0 || g_revsSinceStart <= kSpeedSettleTurns) {
+    return;
+  }
+  const float maxScale = 255.0F / maxDuty;
+  const float minScale = kSpeedMinMaxDuty / maxDuty;
+  const float error = constrain(g_targetHz - g_lastRevHz, -kSpeedMaxErrorHz, kSpeedMaxErrorHz);
+  const float scale = g_dutyScale + kSpeedGainDutyPerHz * error / maxDuty;
+  g_dutySaturated = scale >= maxScale;
+  g_dutyScale = constrain(scale, minScale, maxScale);
+}
+
 // Switch the duty by crank angle. Angle 0 is where the count was last reset (boot or "z").
 void updateProfile(uint32_t nowMs) {
   if (!g_running || !g_profileEnabled || g_requestedDirection != g_direction ||
       g_appliedDuty == 0 || static_cast<int32_t>(nowMs - g_kickUntilMs) < 0) {
+    g_revTrackingValid = false;
     return;
   }
 
-  float turns = static_cast<float>(encoderCountSnapshot()) / kEncoderCountsPerRevExact;
+  const int32_t count = encoderCountSnapshot();
+  if (count != g_profileLastCount || !g_revTrackingValid) {
+    g_profileLastCount = count;
+    g_profileLastMoveMs = nowMs;
+  } else if (nowMs - g_profileLastMoveMs > kStuckRekickMs) {
+    // Stopped mid-turn: kick again, and with speed control ask for more from now on.
+    const uint8_t maxDuty = profileMaxDuty();
+    if (g_speedControl && maxDuty > 0) {
+      g_dutyScale = min(g_dutyScale + kStuckDutyStep / maxDuty, 255.0F / maxDuty);
+    }
+    g_appliedDuty = kKickDuty;
+    g_kickUntilMs = nowMs + kKickMs;
+    g_profileLastMoveMs = nowMs;
+    g_revTrackingValid = false;
+    writeMotor(g_appliedDuty);
+    Serial.printf("[REKICK] count=%ld scale=%.3f\n", static_cast<long>(count), g_dutyScale);
+    return;
+  }
+  updateSpeedControl(count);
+
+  float turns = static_cast<float>(count) / kEncoderCountsPerRevExact - g_profilePhaseTurns;
   turns -= floorf(turns);
-  const uint8_t duty = turns < 0.5F ? g_profileHighDuty : g_profileLowDuty;
+  const uint8_t duty = scaledDuty(turns < 0.5F ? g_profileHighDuty : g_profileLowDuty);
   if (duty != g_appliedDuty) {
     g_appliedDuty = duty;
     writeMotor(duty);
   }
+}
+
+void finishHoming(const char* how) {
+  const bool brake = g_brakePwm;
+  g_brakePwm = true;
+  writeMotor(0);  // brake PWM with duty 0 = both inputs HIGH = short brake
+  delay(kHomeBrakeMs);
+  g_brakePwm = brake;
+  releaseMotor();
+  g_homing = false;
+  const int32_t count = encoderCountSnapshot();
+  const int32_t error = count - g_homeTarget;
+  if (strcmp(how, "done") == 0) {
+    g_homeLeadCounts = constrain(g_homeLeadCounts + 0.7F * error, 0.0F, 150.0F);
+  }
+  Serial.printf("[HOME] %s count=%ld target=%ld error=%ld next_lead=%.0f\n", how,
+                static_cast<long>(count), static_cast<long>(g_homeTarget), static_cast<long>(error),
+                g_homeLeadCounts);
+}
+
+void startHoming(uint32_t nowMs) {
+  if (g_running || g_appliedDuty != 0 || g_direction != Direction::Forward) {
+    Serial.println("[HOME] refused: stop first (forward only)");
+    return;
+  }
+  const int32_t count = encoderCountSnapshot();
+  int32_t turn = static_cast<int32_t>(floorf(count / kEncoderCountsPerRevExact)) + 1;
+  if (turn * kEncoderCountsPerRevExact - count < kHomeMinLeadTurns * kEncoderCountsPerRevExact) {
+    ++turn;
+  }
+  g_homeTarget = static_cast<int32_t>(lroundf(turn * kEncoderCountsPerRevExact));
+  g_homing = true;
+  g_homeExtraDuty = 0;
+  g_homeLastCount = count;
+  g_homeLastMoveMs = nowMs;
+  g_homeStartMs = nowMs;
+  Serial.printf("[HOME] start count=%ld target=%ld\n", static_cast<long>(count),
+                static_cast<long>(g_homeTarget));
+}
+
+void updateHoming(uint32_t nowMs) {
+  const int32_t count = encoderCountSnapshot();
+  const int32_t remaining = g_homeTarget - count;
+  if (remaining <= lroundf(g_homeLeadCounts) + 1) {
+    finishHoming("done");
+    return;
+  }
+  if (nowMs - g_homeStartMs > kHomeTimeoutMs) {
+    finishHoming("timeout");
+    return;
+  }
+  if (count != g_homeLastCount) {
+    g_homeLastCount = count;
+    g_homeLastMoveMs = nowMs;
+  } else if (nowMs - g_homeLastMoveMs > kHomeStuckMs) {
+    // Not moving: push harder until it breaks loose.
+    g_homeExtraDuty = static_cast<uint8_t>(min<int>(g_homeExtraDuty + kHomeStuckStep, 120));
+    g_homeLastMoveMs = nowMs;
+  }
+  const uint8_t base = remaining > kHomeNearCounts ? kHomeFarDuty : kHomeNearDuty;
+  writeMotor(static_cast<uint8_t>(min<int>(base + g_homeExtraDuty, 255)));
 }
 
 void setRunning(bool running) {
@@ -315,6 +504,10 @@ void updateEncoderRate(uint32_t nowMs) {
   if (kEncoderCountsPerRev > 0) {
     Serial.printf(" freq_hz=%.2f", static_cast<float>(g_countsPerSecond) / static_cast<float>(kEncoderCountsPerRev));
   }
+  if (g_speedControl) {
+    Serial.printf(" target_hz=%.2f rev_hz=%.2f hi=%u lo=%u sat=%d", g_targetHz, g_lastRevHz,
+                  scaledDuty(g_profileHighDuty), scaledDuty(g_profileLowDuty), g_dutySaturated ? 1 : 0);
+  }
   Serial.println();
 }
 
@@ -350,10 +543,32 @@ void handleSerial() {
       g_profileHighDuty = static_cast<uint8_t>(constrain(high, 0, 255));
       g_profileLowDuty = static_cast<uint8_t>(constrain(low, 0, 255));
       g_profileEnabled = true;
+      if (g_speedControl) {
+        resetSpeedControl();
+      }
       Serial.printf("[PROFILE] on high=%u low=%u\n", g_profileHighDuty, g_profileLowDuty);
     } else {
       g_profileEnabled = false;
       Serial.println("[PROFILE] off");
+    }
+  } else if (command == 'h') {
+    startHoming(millis());
+  } else if (command == 'a') {
+    float degrees = 0.0F;
+    sscanf(line.c_str(), "a %f", &degrees);
+    g_profilePhaseTurns = degrees / 360.0F;
+    Serial.printf("[PHASE] high half starts at %.1f deg\n", degrees);
+  } else if (command == 'v') {
+    float hz = 0.0F;
+    if (sscanf(line.c_str(), "v %f", &hz) == 1 && hz > 0.0F) {
+      g_speedControl = true;
+      g_targetHz = hz;
+      resetSpeedControl();
+      Serial.printf("[SPEED] target=%.2f Hz start_scale=%.3f\n", g_targetHz, g_dutyScale);
+    } else {
+      g_speedControl = false;
+      g_dutyScale = 1.0F;
+      Serial.println("[SPEED] off");
     }
   } else if (command == 'b') {
     g_brakePwm = line.endsWith("1");
@@ -369,7 +584,8 @@ void handleSerial() {
     setDuty(static_cast<uint8_t>(constrain(line.toInt(), 0, 255)));
   } else {
     Serial.println("[HELP] g=run s=stop f/r=direction z=reset count 0..255=duty "
-                   "p HI LO=half-turn profile b 0/1=coast/brake PWM c=capture d=dump");
+                   "p HI LO=half-turn profile a DEG=profile phase v HZ=speed control h=home "
+                   "b 0/1=coast/brake PWM c=capture d=dump");
   }
 }
 
@@ -457,6 +673,11 @@ void loop() {
   handleSerial();
 
   const uint32_t nowMs = millis();
+  if (g_homing) {
+    updateHoming(nowMs);
+    delay(1);
+    return;
+  }
   updateRamp(nowMs);
   updateProfile(nowMs);
   updateEncoderRate(nowMs);

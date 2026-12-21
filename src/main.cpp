@@ -92,6 +92,7 @@ constexpr uint32_t kHomeStuckMs = 200;
 constexpr uint8_t kHomeStuckStep = 20;
 constexpr uint32_t kHomeBrakeMs = 300;
 constexpr uint32_t kHomeTimeoutMs = 4000;
+constexpr uint32_t kHomeStallMs = 1000;  // not moving this long while homing: give up instead of pushing harder
 // Brake this many counts before the target. Learned from each homing's overshoot, because the
 // coasting distance depends on load and speed and is hard to predict.
 float g_homeLeadCounts = 60.0F;
@@ -99,7 +100,8 @@ bool g_homing = false;
 int32_t g_homeTarget = 0;
 uint8_t g_homeExtraDuty = 0;
 int32_t g_homeLastCount = 0;
-uint32_t g_homeLastMoveMs = 0;
+uint32_t g_homeLastMoveMs = 0;   // last push-harder step (or last move)
+uint32_t g_homeStillSinceMs = 0; // last time the encoder moved while homing
 uint32_t g_homeStartMs = 0;
 
 bool g_profileEnabled = false;
@@ -367,6 +369,7 @@ void startHoming(uint32_t nowMs) {
   g_homeExtraDuty = 0;
   g_homeLastCount = count;
   g_homeLastMoveMs = nowMs;
+  g_homeStillSinceMs = nowMs;
   g_homeStartMs = nowMs;
   Serial.printf("[HOME] start count=%ld target=%ld\n", static_cast<long>(count),
                 static_cast<long>(g_homeTarget));
@@ -386,6 +389,11 @@ void updateHoming(uint32_t nowMs) {
   if (count != g_homeLastCount) {
     g_homeLastCount = count;
     g_homeLastMoveMs = nowMs;
+    g_homeStillSinceMs = nowMs;
+  } else if (nowMs - g_homeStillSinceMs > kHomeStallMs) {
+    // Blocked (e.g. by the body or a strap): stop rather than keep pushing.
+    finishHoming("stalled");
+    return;
   } else if (nowMs - g_homeLastMoveMs > kHomeStuckMs) {
     // Not moving: push harder until it breaks loose.
     g_homeExtraDuty = static_cast<uint8_t>(min<int>(g_homeExtraDuty + kHomeStuckStep, 120));
@@ -523,8 +531,15 @@ void handleSerial() {
 
   const char command = line.charAt(0);
   if (command == 'g') {
-    setRunning(true);
+    if (g_homing) {
+      Serial.println("[MOTOR] refused: homing (send s to stop)");
+    } else {
+      setRunning(true);
+    }
   } else if (command == 's') {
+    if (g_homing) {
+      finishHoming("stopped");
+    }
     setRunning(false);
   } else if (command == 'f') {
     g_requestedDirection = Direction::Forward;
@@ -667,7 +682,13 @@ void loop() {
         (g_presetIndex + 1U) % (sizeof(kDutyPresets) / sizeof(kDutyPresets[0])));
     setDuty(kDutyPresets[g_presetIndex]);
   } else if (M5.BtnA.wasClicked()) {
-    setRunning(!g_running);
+    if (g_homing) {
+      // The button is the hand stop: end homing and stay stopped.
+      finishHoming("stopped");
+      setRunning(false);
+    } else {
+      setRunning(!g_running);
+    }
   }
 
   handleSerial();

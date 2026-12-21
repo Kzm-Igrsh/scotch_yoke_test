@@ -562,10 +562,14 @@ void handleSerial() {
     int high = 0;
     int low = 0;
     if (sscanf(line.c_str(), "p %d %d", &high, &low) == 2) {
+      const uint8_t previousMax = profileMaxDuty();
       g_profileHighDuty = static_cast<uint8_t>(constrain(high, 0, 255));
       g_profileLowDuty = static_cast<uint8_t>(constrain(low, 0, 255));
       g_profileEnabled = true;
-      if (g_speedControl) {
+      // Swapping HI and LO (condition A <-> B) keeps the larger duty, so the learned scale still
+      // fits. Resetting it here restarted every presentation from the bench feedforward, which
+      // fell short of the target when the yoke was held by hand (2026-12-21).
+      if (g_speedControl && profileMaxDuty() != previousMax) {
         resetSpeedControl();
       }
       Serial.printf("[PROFILE] on high=%u low=%u\n", g_profileHighDuty, g_profileLowDuty);

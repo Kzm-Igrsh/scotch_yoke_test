@@ -282,10 +282,17 @@ void updateSpeedControl(int32_t count) {
     return;
   }
   const uint32_t elapsedUs = nowUs - g_lastRevUs;
-  g_lastRevHz = elapsedUs > 0 ? abs(revIndex - g_lastRevIndex) * 1e6F / elapsedUs : 0.0F;
+  const int32_t turns = abs(revIndex - g_lastRevIndex);
+  // Tracking (re)starts mid-turn, so the first interval is only part of a turn and would read as a
+  // far too high frequency (29.66 Hz after a re-kick at 7.5 Hz). Only time it from the next turn.
+  const bool partialTurn = g_revsSinceStart == 0;
   g_lastRevIndex = revIndex;
   g_lastRevUs = nowUs;
   ++g_revsSinceStart;
+  if (partialTurn) {
+    return;
+  }
+  g_lastRevHz = elapsedUs > 0 ? turns * 1e6F / elapsedUs : 0.0F;
 
   const uint8_t maxDuty = profileMaxDuty();
   if (!g_speedControl || maxDuty == 0 || g_revsSinceStart <= kSpeedSettleTurns) {
